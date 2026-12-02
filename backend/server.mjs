@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { config, mondaySecrets } from './config.mjs'
 import { extractInvoice } from './extractor.mjs'
 import {
-  getBoardIdFromItem, getLatestFileUrl, getColumnTypes,
+  getBoardIdFromItem, getLatestFileUrl, getColumnTypes, getColumnInfo,
   buildColumnValues, writeColumns, postComment, setStatus, getStatusColumnId, getAccountInfo,
   writeLineItemSubitems, renameItem,
 } from './monday.mjs'
@@ -629,8 +629,8 @@ app.post('/monday/extract', async (req, res) => {
     }
 
     // 6) Escribir en las columnas mapeadas (según su tipo).
-    const colTypes = await getColumnTypes(shortLivedToken, boardId)
-    const cv = buildColumnValues(mapping, data, colTypes)
+    const { types: colTypes, labels: colLabels } = await getColumnInfo(shortLivedToken, boardId)
+    const cv = buildColumnValues(mapping, data, colTypes, colLabels)
     await writeColumns(shortLivedToken, boardId, itemId, cv)
     // Punto de no retorno: la factura YA quedó cargada. Si algo falla más adelante
     // (comentario, subítems, renombre), NO hay que liberar la llave de duplicados:

@@ -64,11 +64,53 @@ export async function getLatestFileUrl(token, itemId, preferredColumnId = '') {
   return { url: chosen.public_url, mediaType: chosen.mime }
 }
 
+// Etiquetas (opciones) de una columna de estado o desplegable, desde settings_str.
+// Estado: { labels: { "0": "Pendiente", ... } }. Desplegable: { labels: [{ id, name }] }.
+function labelsOf(settingsStr) {
+  try {
+    const l = JSON.parse(settingsStr || '{}').labels
+    const arr = Array.isArray(l) ? l.map((x) => x?.name ?? x?.label) : Object.values(l || {})
+    return arr.map((x) => String(x ?? '').trim()).filter(Boolean)
+  } catch { return [] }
+}
+
+// Tipos y etiquetas del board, en UNA sola consulta: { types: {colId: type}, labels: {colId: [etiquetas]} }.
+export async function getColumnInfo(token, boardId) {
+  const d = await gql(token, `query { boards(ids: [${Number(boardId)}]) { columns { id type settings_str } } }`)
+  const cols = d?.boards?.[0]?.columns || []
+  const types = Object.fromEntries(cols.map((c) => [c.id, c.type]))
+  const labels = {}
+  for (const c of cols) {
+    if (c.type === 'dropdown' || c.type === 'status' || c.type === 'color') labels[c.id] = labelsOf(c.settings_str)
+  }
+  return { types, labels }
+}
+
 // Tipos de columna del board { columnId: type }.
 export async function getColumnTypes(token, boardId) {
-  const d = await gql(token, `query { boards(ids: [${Number(boardId)}]) { columns { id type } } }`)
-  const cols = d?.boards?.[0]?.columns || []
-  return Object.fromEntries(cols.map((c) => [c.id, c.type]))
+  return (await getColumnInfo(token, boardId)).types
+}
+
+// Forma comparable de una etiqueta: sin mayúsculas, tildes ni signos, y con "tique" = "ticket"
+// (el nombre oficial de ARCA es "Tique Factura A"; muchos tableros lo escriben "Ticket").
+function normLabel(s) {
+  return String(s ?? '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    .replace(/\b(tique|tiquet|tiquets|tickets)\b/g, 'ticket')
+}
+
+// Si el tablero ya tiene una etiqueta equivalente a lo que leyó la IA, usa ESA en vez de crear
+// una nueva (monday crea la que falta, y las automatizaciones del cliente solo conocen las suyas:
+// "Tique Factura A" ≠ "Ticket Factura A", "Nota de Crédito A" ≠ "Nota de Credito A").
+// Solo cambia el valor si hay UNA coincidencia clara; si no, queda como lo leyó la IA.
+export function matchLabel(raw, labels) {
+  if (!Array.isArray(labels) || !labels.length) return raw
+  if (labels.includes(raw)) return raw
+  const n = normLabel(raw)
+  if (!n) return raw
+  const hits = labels.filter((l) => normLabel(l) === n)
+  return hits.length === 1 ? hits[0] : raw
 }
 
 // Normaliza montos de cualquier locale a número JS. Red de seguridad por si la IA
@@ -100,6 +142,26 @@ function toNumber(raw) {
   return Number.isFinite(n) ? Number(n.toPrecision(15)) : null
 }
 
+// Cantidad de un renglón. "1.000" es ambiguo: los tickets de ARCA imprimen la cantidad con
+// 3 decimales (1.000 = una unidad), pero toNumber lo lee como mil. Caso real: Galmes
+// 00025-00002133, "1.000/7850.1500" quedó con Cantidad 1000 y generó stock de más.
+// Se prueban las dos lecturas y gana la que cumple cantidad × precio ≈ subtotal del renglón
+// (con margen para bonificaciones: la lectura buena queda a menos de ~3x, la mala a 1000x).
+// Sin precio o subtotal, o si ninguna cuadra, queda lo de siempre (toNumber).
+export function resolveQuantity(qRaw, unitRaw, subRaw) {
+  const dflt = toNumber(qRaw)
+  const s = String(qRaw ?? '').trim()
+  if (!/^\d{1,3}[.,]\d{3}$/.test(s)) return dflt
+  const dec = Number(s.replace(',', '.'))
+  const unit = toNumber(unitRaw), sub = toNumber(subRaw)
+  if (!(dec > 0) || !unit || !sub) return dflt
+  const off = (q) => Math.abs(Math.log10((q * unit) / sub))
+  const mil = dec * 1000
+  if (off(dec) < 0.5) return dec
+  if (off(mil) < 0.5) return mil
+  return dflt
+}
+
 function toDate(raw) {
   const s = String(raw).trim()
   // ISO YYYY-MM-DD (lo que ya devuelve Claude).
@@ -114,7 +176,7 @@ function toDate(raw) {
 }
 
 // Arma el objeto column_values según el tipo de cada columna mapeada.
-export function buildColumnValues(mapping, data, colTypes) {
+export function buildColumnValues(mapping, data, colTypes, colLabels = {}) {
   const cv = {}
   for (const [field, colId] of Object.entries(mapping || {})) {
     if (!colId) continue
@@ -129,9 +191,9 @@ export function buildColumnValues(mapping, data, colTypes) {
       const dd = toDate(raw)
       if (dd) cv[colId] = { date: dd }
     } else if (type === 'status' || type === 'color') {
-      cv[colId] = { label: raw }
+      cv[colId] = { label: matchLabel(raw, colLabels[colId]) }
     } else if (type === 'dropdown') {
-      cv[colId] = { labels: [raw] }
+      cv[colId] = { labels: [matchLabel(raw, colLabels[colId])] }
     } else {
       cv[colId] = raw // text, long_text, name, etc.
     }
@@ -340,7 +402,12 @@ export async function writeLineItemSubitems(token, itemId, lines, lang = 'en', l
       const col = colOf(f); if (!col) continue
       const crudo = ln[f]
       if (crudo == null || String(crudo).trim() === '') continue
-      if (LI_NUM.has(f)) { const n = toNumber(crudo); if (n != null) cv[col] = String(n); continue }
+      if (LI_NUM.has(f)) {
+        const n = f === 'quantity' ? resolveQuantity(crudo, ln.unit_price, ln.subtotal ?? ln.total) : toNumber(crudo)
+        if (f === 'quantity' && n !== toNumber(crudo)) console.warn(`[subitems] item=${itemId} renglón ${idx + 1}: cantidad "${crudo}" leída como ${n} (cantidad × precio cuadra con el subtotal)`)
+        if (n != null) cv[col] = String(n)
+        continue
+      }
       // Fecha: monday la quiere como objeto y solo acepta AAAA-MM-DD.
       if (LI_DATE.has(f)) { const d = String(crudo).trim(); if (/^\d{4}-\d{2}-\d{2}$/.test(d)) cv[col] = { date: d }; continue }
       cv[col] = String(crudo).trim().slice(0, 255)
