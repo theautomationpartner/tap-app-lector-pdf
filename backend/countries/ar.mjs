@@ -69,7 +69,7 @@ function applyQr(data, q) {
   const rec = fmtReceptor(q.tipoDocRec, q.nroDocRec); if (rec) data.customer_tax_id = rec
   if (q.fecha) data.issue_date = q.fecha
   data.currency = ({ PES: 'ARS', DOL: 'USD' })[q.moneda] || data.currency || 'ARS'
-  data.total_amount = String(q.importe)
+  data.total_amount = String(Math.round(Number(q.importe) * 100) / 100)
   const ancho = anchoPtoVta(data, q.ptoVta)
   data.invoice_number = invNum(q.ptoVta, q.nroCmp, ancho)
   data.document_type = name

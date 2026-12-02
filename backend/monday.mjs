@@ -83,13 +83,21 @@ function toNumber(raw) {
     else s = s.replace(/,/g, '')                                                            // 1,234.56
   } else if (hasComma) {
     const p = s.split(',')
-    s = (p.length === 2 && p[1].length <= 2) ? p[0] + '.' + p[1] : s.replace(/,/g, '')       // 1234,56 vs 1,234 (miles)
+    // misma regla que el punto: miles solo si todos los grupos tras la primera coma tienen 3 dígitos
+    const esMiles = p.length > 1 && p[0].length >= 1 && p[0].length <= 3 && p.slice(1).every(g => g.length === 3)
+    s = esMiles ? s.replace(/,/g, '') : (p.length === 2 ? p[0] + '.' + p[1] : s.replace(/,/g, '')) // 1234,56 / 1361841,1800000002 vs 1,234
   } else if (hasDot) {
     const p = s.split('.')
-    if (!(p.length === 2 && p[1].length <= 2)) s = s.replace(/\./g, '')                      // 354.172 / 1.234.567 = miles
+    // Es de miles solo si TODOS los grupos tras el primer punto tienen exactamente 3 dígitos
+    // (354.172 / 1.234.567). Cualquier otra cosa es decimal: "1361841.18" y también
+    // "1361841.1800000002" (residuo de una suma en coma flotante). Antes todo lo que no
+    // fuera 1-2 decimales se tomaba como miles y ese total quedaba en 13618411800000002.
+    const esMiles = p.length > 1 && p[0].length >= 1 && p[0].length <= 3 && p.slice(1).every(g => g.length === 3)
+    if (esMiles) s = s.replace(/\./g, '')
   }
   const n = Number(s)
-  return Number.isFinite(n) ? n : null
+  // toPrecision(15) borra el ruido binario (…1800000002 → …18) sin tocar decimales reales
+  return Number.isFinite(n) ? Number(n.toPrecision(15)) : null
 }
 
 function toDate(raw) {
